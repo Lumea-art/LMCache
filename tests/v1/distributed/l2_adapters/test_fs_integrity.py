@@ -12,9 +12,14 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_key_sidecar,
+)
 from lmcache.v1.distributed.l2_adapters.fs_integrity import (
     NON_CANONICAL_NAME,
+    ORPHAN_SIDECAR,
+    SIDECAR_MISMATCH,
     STAGING_LEFTOVER,
     UNDECODABLE_NAME,
     ZERO_BYTE_FILE,
@@ -265,3 +270,58 @@ def test_a_crashed_delete_scans_clean(tmp_path):
 
     # A delete is either fully applied or not applied at all.
     assert scan_fs_directory(tmp_path).clean
+
+
+def _long_key(hash_byte: int) -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=bytes([hash_byte]) * 32, model_name="m" * 240, kv_rank=1
+    )
+
+
+def _write_sidecar_pair(root: Path, key: ObjectKey) -> tuple[Path, Path]:
+    data = _write(root, encode_fs_filename(key))
+    sidecar = data.with_suffix(".key")
+    sidecar.write_text(encode_key_sidecar(key), encoding="utf-8")
+    return data, sidecar
+
+
+def test_a_healthy_sidecar_is_clean(tmp_path):
+    _write_sidecar_pair(tmp_path, _long_key(1))
+
+    assert scan_fs_directory(tmp_path).clean
+
+
+def test_a_sidecar_without_its_data_is_an_orphan(tmp_path):
+    name = "l-" + "a" * 64 + ".key"
+    (tmp_path / name).write_text("payload", encoding="utf-8")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [ORPHAN_SIDECAR]
+
+
+def test_a_tampered_sidecar_is_a_mismatch(tmp_path):
+    _, sidecar = _write_sidecar_pair(tmp_path, _long_key(2))
+    sidecar.write_text("not-a-storage-name", encoding="utf-8")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [SIDECAR_MISMATCH]
+
+
+def test_a_sidecar_copied_from_another_object_is_a_mismatch(tmp_path):
+    _, sidecar = _write_sidecar_pair(tmp_path, _long_key(3))
+    _write_sidecar_pair(tmp_path, _long_key(4))
+    sidecar.write_text(encode_key_sidecar(_long_key(4)), encoding="utf-8")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [SIDECAR_MISMATCH]
+
+
+def test_a_sidecar_with_a_non_digest_name_is_undecodable(tmp_path):
+    (tmp_path / "object.key").write_text("payload", encoding="utf-8")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [UNDECODABLE_NAME]

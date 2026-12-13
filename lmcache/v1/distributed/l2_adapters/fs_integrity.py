@@ -19,7 +19,12 @@ import re
 
 # First Party
 from lmcache.v1.distributed.key_codec import (
+    FS_SIDECAR_SUFFIX,
+    decode_key_sidecar,
     encode_fs_filename,
+    encode_key_sidecar,
+    fs_digest_name,
+    is_digest_fs_name,
     try_decode_fs_filename,
 )
 
@@ -45,6 +50,15 @@ NON_CANONICAL_NAME = "non_canonical_name"
 #: but is a healthy object when non-empty, so a directory of long keys can be
 #: clean.
 _DIGEST_FS_NAME_RE = re.compile(r"l-[0-9a-f]{64}\.data")
+
+SIDECAR_MISMATCH = "sidecar_mismatch"
+"""A sidecar whose payload is not the name its data file hashes."""
+
+ORPHAN_SIDECAR = "orphan_sidecar"
+"""A sidecar whose data file is missing."""
+
+#: A digest sidecar: ``l-<sha256>.key`` next to ``l-<sha256>.data``.
+_DIGEST_SIDECAR_RE = re.compile(r"l-([0-9a-f]{64})\.key")
 
 
 @dataclass(frozen=True)
@@ -100,6 +114,35 @@ def _size_finding(path: Path, relative: str) -> Finding | None:
     return None
 
 
+def _inspect_sidecar(path: Path, relative: str) -> Finding | None:
+    """Classify a ``.key`` sidecar against the data file it belongs to.
+
+    The payload percent-encodes the model; decoding it must round-trip and the
+    digest name of the decoded key must be the data file next to it, so a
+    copied or stale sidecar is reported rather than trusted. Recovery of the
+    key from a sidecar belongs to the index, not to this read-only scan.
+    """
+    match = _DIGEST_SIDECAR_RE.fullmatch(path.name)
+    if match is None:
+        return Finding(UNDECODABLE_NAME, relative, "sidecar name is not a digest name")
+    data_path = path.with_suffix(DATA_SUFFIX)
+    if not data_path.is_file():
+        return Finding(ORPHAN_SIDECAR, relative, f"missing {data_path.name}")
+    try:
+        payload = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        key = decode_key_sidecar(payload)
+    except ValueError:
+        return Finding(SIDECAR_MISMATCH, relative, "payload is not a storage name")
+    if encode_key_sidecar(key) != payload or fs_digest_name(key) != data_path.name:
+        return Finding(
+            SIDECAR_MISMATCH, relative, "payload does not match its data file"
+        )
+    return None
+
+
 def _inspect(path: Path, root: Path, tmp_root: Path | None) -> Finding | None:
     """Classify one file.
 
@@ -119,7 +162,10 @@ def _inspect(path: Path, root: Path, tmp_root: Path | None) -> Finding | None:
     if path.name.endswith(STAGING_SUFFIX):
         return Finding(STAGING_LEFTOVER, relative, "staging file with a .tmp suffix")
 
-    if _DIGEST_FS_NAME_RE.fullmatch(path.name):
+    if path.name.endswith(FS_SIDECAR_SUFFIX):
+        return _inspect_sidecar(path, relative)
+
+    if is_digest_fs_name(path.name):
         # A long key stored under its digest: healthy while non-empty; the key
         # is just not in the name. #7047 adds the sidecar that makes it
         # recoverable.

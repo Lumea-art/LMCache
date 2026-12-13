@@ -382,6 +382,11 @@ store's staging file looks like a leftover.
    * - ``staging_leftover``
      - A staging file the writer did not rename into place: a ``.tmp`` file, or
        a file under the configured ``relative_tmp_dir``.
+   * - ``sidecar_mismatch``
+     - A ``.key`` sidecar whose payload does not hash back to the data file
+       next to it; a stale or copied sidecar is not trusted.
+   * - ``orphan_sidecar``
+     - A ``.key`` sidecar whose data file is missing.
 
 Long names (``l-<sha256>.data``) are healthy when non-empty: the key is simply
 not recoverable from the name.
